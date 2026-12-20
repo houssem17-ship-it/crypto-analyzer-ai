@@ -1,13 +1,28 @@
-import asyncio
+import streamlit as st
 import urllib.request
 import json
 from datetime import datetime, timezone
 
-# ============ الإعدادات ============
-TELEGRAM_TOKEN = "ضع_توكن_البوت_هنا"
-TELEGRAM_CHAT_ID = "ضع_معرف_المحادثة_هنا"
-TWELVEDATA_KEY = "ضع_مفتاح_TwelveData_هنا"  # مجاني من twelvedata.com
+# ============ إعداد الصفحة ============
+st.set_page_config(page_title="محلل العملات ICT", page_icon="📊", layout="wide")
+st.title("📊 محلل العملات الرقمية والفوركس — مدرسة ICT")
 
+# ============ الشريط الجانبي ============
+with st.sidebar:
+    st.header("⚙️ الإعدادات")
+    twelvedata_key = st.text_input("مفتاح TwelveData", type="password")
+    telegram_token = st.text_input("توكن بوت تيليغرام", type="password")
+    telegram_chat = st.text_input("Chat ID", type="password")
+    
+    st.markdown("---")
+    st.markdown("**الفريمات المطلوبة**")
+    selected_tfs = st.multiselect(
+        "اختر الفريمات",
+        ["1min", "5min", "15min", "1h", "1day"],
+        default=["15min", "1h", "1day"]
+    )
+
+# ============ قوائم الأزواج ============
 SYMBOLS_FOREX = {
     "EUR/USD": "EURUSD",
     "EUR/CHF": "EURCHF",
@@ -19,30 +34,23 @@ SYMBOLS_CRYPTO = {
     "XRP/USD": "ripple",
     "SOL/USD": "solana",
 }
-
-TIMEFRAMES_FOREX = ["1min", "5min", "15min", "1h", "1day"]
-TIMEFRAMES_CRYPTO = ["1m", "5m", "15m", "1h", "1d"]
-
+CRYPTO_TF_MAP = {
+    "1min": "1m", "5min": "5m", "15min": "15m", "1h": "1h", "1day": "1d"
+}
 
 # ============ جلب البيانات ============
 def get_forex_ohlc(symbol, interval, limit=100):
     url = (f"https://api.twelvedata.com/time_series?symbol={symbol}"
-           f"&interval={interval}&outputsize={limit}&apikey={TWELVEDATA_KEY}")
+           f"&interval={interval}&outputsize={limit}&apikey={twelvedata_key}")
     with urllib.request.urlopen(url, timeout=15) as r:
         data = json.loads(r.read().decode())
     if "values" not in data:
         raise Exception(data.get("message", "خطأ في جلب البيانات"))
-    candles = []
-    for v in reversed(data["values"]):
-        candles.append({
-            "open": float(v["open"]),
-            "high": float(v["high"]),
-            "low": float(v["low"]),
-            "close": float(v["close"]),
-            "time": v["datetime"],
-        })
-    return candles
-
+    return [{
+        "open": float(v["open"]), "high": float(v["high"]),
+        "low": float(v["low"]), "close": float(v["close"]),
+        "time": v["datetime"],
+    } for v in reversed(data["values"])]
 
 def get_crypto_ohlc(coin_id, interval, limit=100):
     days_map = {"1m": 1, "5m": 1, "15m": 1, "1h": 2, "1d": 30}
@@ -51,12 +59,10 @@ def get_crypto_ohlc(coin_id, interval, limit=100):
            f"?vs_currency=usd&days={days}")
     with urllib.request.urlopen(url, timeout=15) as r:
         raw = json.loads(r.read().decode())
-    candles = [{"open": c[1], "high": c[2], "low": c[3],
-                "close": c[4], "time": str(c[0])} for c in raw]
-    return candles[-limit:]
+    return [{"open": c[1], "high": c[2], "low": c[3],
+             "close": c[4], "time": str(c[0])} for c in raw][-limit:]
 
-
-# ============ أدوات ICT ============
+# ============ أدوات ICT (نفس الكود السابق) ============
 def find_swings(ohlc, lookback=3):
     highs, lows = [], []
     for i in range(lookback, len(ohlc) - lookback):
@@ -67,10 +73,8 @@ def find_swings(ohlc, lookback=3):
             lows.append((i, ohlc[i]["low"]))
     return highs, lows
 
-
-def htf_bias(ohlc_daily):
-    """اتجاه الفريم اليومي: صاعد / هابط / محايد"""
-    highs, lows = find_swings(ohlc_daily, 2)
+def htf_bias(ohlc):
+    highs, lows = find_swings(ohlc, 2)
     if len(highs) < 2 or len(lows) < 2:
         return "neutral"
     if highs[-1][1] > highs[-2][1] and lows[-1][1] > lows[-2][1]:
@@ -79,180 +83,161 @@ def htf_bias(ohlc_daily):
         return "bearish"
     return "neutral"
 
-
 def premium_discount(ohlc):
-    """تحديد منطقة Premium/Discount بناءً على آخر قمة وقاع"""
     highs, lows = find_swings(ohlc, 3)
     if not highs or not lows:
         return None
-    range_high = highs[-1][1]
-    range_low = lows[-1][1]
-    mid = (range_high + range_low) / 2
-    price = ohlc[-1]["close"]
-    zone = "premium" if price > mid else "discount"
-    return {"zone": zone, "high": range_high, "low": range_low, "mid": mid}
-
+    rh, rl = highs[-1][1], lows[-1][1]
+    mid = (rh + rl) / 2
+    return {"zone": "premium" if ohlc[-1]["close"] > mid else "discount",
+            "high": rh, "low": rl, "mid": mid}
 
 def detect_mss(ohlc):
     highs, lows = find_swings(ohlc, 2)
     if len(highs) < 2 or len(lows) < 2:
         return None
-    last_close = ohlc[-1]["close"]
-    prev_high = highs[-2][1]
-    prev_low = lows[-2][1]
-    if last_close > prev_high:
-        return "bullish_mss"
-    if last_close < prev_low:
-        return "bearish_mss"
+    close = ohlc[-1]["close"]
+    if close > highs[-2][1]: return "bullish_mss"
+    if close < lows[-2][1]: return "bearish_mss"
     return None
-
 
 def detect_order_block(ohlc):
-    if len(ohlc) < 10:
-        return None
+    if len(ohlc) < 10: return None
     bodies = [abs(c["close"] - c["open"]) for c in ohlc[-20:]]
-    avg_body = sum(bodies) / len(bodies) if bodies else 0
+    avg = sum(bodies) / len(bodies) if bodies else 0
     for i in range(len(ohlc) - 3, max(len(ohlc) - 15, 0), -1):
-        body = abs(ohlc[i]["close"] - ohlc[i]["open"])
-        if body > avg_body * 1.5:
+        if abs(ohlc[i]["close"] - ohlc[i]["open"]) > avg * 1.5:
             ob = ohlc[i - 1]
-            if ohlc[i]["close"] > ohlc[i]["open"]:
-                return {"type": "bullish_ob", "low": ob["low"], "high": ob["high"]}
-            else:
-                return {"type": "bearish_ob", "low": ob["low"], "high": ob["high"]}
+            t = "bullish_ob" if ohlc[i]["close"] > ohlc[i]["open"] else "bearish_ob"
+            return {"type": t, "low": ob["low"], "high": ob["high"]}
     return None
 
-
 def detect_fvg(ohlc):
-    if len(ohlc) < 3:
-        return None
-    c0, c1, c2 = ohlc[-3], ohlc[-2], ohlc[-1]
+    if len(ohlc) < 3: return None
+    c0, c2 = ohlc[-3], ohlc[-1]
     if c2["low"] > c0["high"]:
         return {"type": "bullish_fvg", "low": c0["high"], "high": c2["low"]}
     if c2["high"] < c0["low"]:
         return {"type": "bearish_fvg", "low": c2["high"], "high": c0["low"]}
     return None
 
-
-def detect_liquidity_sweep(ohlc):
+def detect_sweep(ohlc):
     highs, lows = find_swings(ohlc, 2)
-    if not highs or not lows:
-        return None
+    if not highs or not lows: return None
     last = ohlc[-1]
-    last_high = highs[-1][1]
-    last_low = lows[-1][1]
-    if last["high"] > last_high and last["close"] < last_high:
+    if last["high"] > highs[-1][1] and last["close"] < highs[-1][1]:
         return "bearish_sweep"
-    if last["low"] < last_low and last["close"] > last_low:
+    if last["low"] < lows[-1][1] and last["close"] > lows[-1][1]:
         return "bullish_sweep"
     return None
 
-
-# ============ جلسات القتل (Killzones) ============
 def current_killzone():
-    hour = datetime.now(timezone.utc).hour
-    if 7 <= hour < 10:
-        return "London Killzone (7-10 UTC)"
-    if 12 <= hour < 15:
-        return "New York Killzone (12-15 UTC)"
-    if 0 <= hour < 3:
-        return "Asia Killzone (0-3 UTC)"
-    return "خارج الجلسات النشطة"
-
+    h = datetime.now(timezone.utc).hour
+    if 7 <= h < 10: return "London Killzone"
+    if 12 <= h < 15: return "New York Killzone"
+    if 0 <= h < 3: return "Asia Killzone"
+    return "خارج الجلسات"
 
 # ============ التحليل ============
-def analyze_symbol(symbol, kind, name):
+def analyze_symbol(symbol, kind, tfs):
     try:
         if kind == "forex":
             daily = get_forex_ohlc(symbol, "1day")
-            bias = htf_bias(daily)
-            tfs = TIMEFRAMES_FOREX
         else:
             daily = get_crypto_ohlc(symbol, "1d", 60)
-            bias = htf_bias(daily)
-            tfs = TIMEFRAMES_CRYPTO
+        bias = htf_bias(daily)
 
-        lines = [f"\n*{name}* — Bias يومي: {bias}"]
+        results = []
         for tf in tfs:
-            ohlc = get_forex_ohlc(symbol, tf) if kind == "forex" else get_crypto_ohlc(symbol, tf)
-            if len(ohlc) < 10:
-                continue
-
-            pd = premium_discount(ohlc)
-            mss = detect_mss(ohlc)
-            ob = detect_order_block(ohlc)
-            fvg = detect_fvg(ohlc)
-            sweep = detect_liquidity_sweep(ohlc)
-
-            signals = []
-            if mss: signals.append(mss)
-            if ob: signals.append(f"OB:{ob['type']}")
-            if fvg: signals.append(f"FVG:{fvg['type']}")
-            if sweep: signals.append(f"Sweep:{sweep}")
-
-            # فلتر القوة: لا إشارة إلا إذا توافق MSS مع Bias
-            strength = "—"
-            if mss and bias != "neutral":
-                if ("bullish" in mss and bias == "bullish") or \
-                   ("bearish" in mss and bias == "bearish"):
-                    strength = "✅ إشارة قوية (توافق Bias)"
+            try:
+                if kind == "forex":
+                    ohlc = get_forex_ohlc(symbol, tf)
                 else:
-                    strength = "⚠️ إشارة معاكسة للاتجاه"
+                    ohlc = get_crypto_ohlc(symbol, CRYPTO_TF_MAP[tf])
+                if len(ohlc) < 10:
+                    continue
 
-            zone_txt = f" | {pd['zone']}" if pd else ""
-            if signals:
-                lines.append(f"  [{tf}]{zone_txt} | {' | '.join(signals)} | {strength}")
-        return "\n".join(lines)
+                pd = premium_discount(ohlc)
+                mss = detect_mss(ohlc)
+                ob = detect_order_block(ohlc)
+                fvg = detect_fvg(ohlc)
+                sweep = detect_sweep(ohlc)
+
+                sigs = [x for x in [mss, 
+                                    f"OB:{ob['type']}" if ob else None,
+                                    f"FVG:{fvg['type']}" if fvg else None,
+                                    f"Sweep:{sweep}" if sweep else None] if x]
+
+                strength = "—"
+                if mss and bias != "neutral":
+                    if ("bullish" in mss and bias == "bullish") or \
+                       ("bearish" in mss and bias == "bearish"):
+                        strength = "✅ قوية"
+                    else:
+                        strength = "⚠️ معاكسة"
+
+                results.append({
+                    "الفريم": tf,
+                    "المنطقة": pd["zone"] if pd else "—",
+                    "الإشارات": " | ".join(sigs) if sigs else "لا إشارة",
+                    "القوة": strength
+                })
+            except Exception:
+                continue
+        return bias, results
     except Exception as e:
-        return f"\n*{name}*: خطأ — {e}"
+        return f"خطأ: {e}", []
 
+# ============ الواجهة ============
+st.info(f"⏰ الجلسة الحالية: {current_killzone()} — {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}")
 
-def build_report():
-    tz = current_killzone()
-    lines = [
-        "📊 *تحليل ICT شامل*",
-        f"🕐 {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}",
-        f"⏰ الجلسة الحالية: {tz}",
-        "────────────────────"
-    ]
-
-    for name, sym in SYMBOLS_FOREX.items():
-        lines.append(analyze_symbol(sym, "forex", name))
-    for name, cid in SYMBOLS_CRYPTO.items():
-        lines.append(analyze_symbol(cid, "crypto", name))
-
-    if "خارج" in tz:
-        lines.append("\n⚠️ خارج Killzone — الإشارات أقل موثوقية")
+if st.button("🚀 بدء التحليل", type="primary"):
+    if not twelvedata_key:
+        st.warning("⚠️ أدخل مفتاح TwelveData أولاً في الشريط الجانبي")
     else:
-        lines.append("\n✅ داخل Killzone — بيئة مناسبة للإشارات")
+        full_report = []
+        full_report.append(f"📊 تحليل ICT — {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}")
+        full_report.append(f"الجلسة: {current_killzone()}\n")
 
-    return "\n".join(lines)
+        for name, sym in SYMBOLS_FOREX.items():
+            with st.spinner(f"تحليل {name}..."):
+                bias, results = analyze_symbol(sym, "forex", selected_tfs)
+            st.subheader(f"💱 {name} — Bias يومي: {bias}")
+            if results:
+                st.table(results)
+                full_report.append(f"\n{name} (Bias: {bias})")
+                for r in results:
+                    full_report.append(f"  {r['الفريم']} | {r['المنطقة']} | {r['الإشارات']} | {r['القوة']}")
+            else:
+                st.write("لا توجد بيانات كافية")
 
+        for name, cid in SYMBOLS_CRYPTO.items():
+            with st.spinner(f"تحليل {name}..."):
+                bias, results = analyze_symbol(cid, "crypto", selected_tfs)
+            st.subheader(f"🪙 {name} — Bias يومي: {bias}")
+            if results:
+                st.table(results)
+                full_report.append(f"\n{name} (Bias: {bias})")
+                for r in results:
+                    full_report.append(f"  {r['الفريم']} | {r['المنطقة']} | {r['الإشارات']} | {r['القوة']}")
+            else:
+                st.write("لا توجد بيانات كافية")
 
-# ============ تيليغرام ============
-async def send_telegram(text):
-    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
-    data = json.dumps({
-        "chat_id": TELEGRAM_CHAT_ID,
-        "text": text,
-        "parse_mode": "Markdown"
-    }).encode()
-    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
-    try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            return resp.status == 200
-    except Exception as e:
-        print(f"خطأ في الإرسال: {e}")
-        return False
-
-
-async def main():
-    print("جاري التحليل...")
-    report = build_report()
-    print(report)
-    ok = await send_telegram(report)
-    print("✅ تم الإرسال إلى تيليغرام" if ok else "❌ فشل الإرسال")
-
-
-if __name__ == "__main__":
-    asyncio.run(main())
+        # زر إرسال تيليغرام
+        st.markdown("---")
+        if st.button("📤 إرسال التقرير إلى تيليغرام"):
+            if not telegram_token or not telegram_chat:
+                st.warning("أدخل توكن تيليغرام و Chat ID")
+            else:
+                text = "\n".join(full_report)
+                url = f"https://api.telegram.org/bot{telegram_token}/sendMessage"
+                data = json.dumps({"chat_id": telegram_chat, "text": text}).encode()
+                req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
+                try:
+                    with urllib.request.urlopen(req, timeout=15) as resp:
+                        if resp.status == 200:
+                            st.success("✅ تم الإرسال بنجاح")
+                        else:
+                            st.error("فشل الإرسال")
+                except Exception as e:
+                    st.error(f"خطأ: {e}")
