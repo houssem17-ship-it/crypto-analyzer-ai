@@ -24,9 +24,9 @@ with st.sidebar:
 
 # ============ قوائم الأزواج ============
 SYMBOLS_FOREX = {
-    "EUR/USD": "EURUSD",
-    "EUR/CHF": "EURCHF",
-    "AUD/USD": "AUDUSD",
+    "EUR/USD": "EUR/USD",
+    "EUR/CHF": "EUR/CHF",
+    "AUD/USD": "AUD/USD",
 }
 SYMBOLS_CRYPTO = {
     "BTC/USD": "bitcoin",
