@@ -16,6 +16,7 @@ last_sent = {}
 last_forex_call = 0
 scan_index = 0
 last_scan_time = 0
+skip_auto_until = 0
 
 # ============ Telegram ============
 def tg_send(text, chat_id=CHAT_ID):
@@ -36,7 +37,7 @@ def tg_get_updates(offset):
     except Exception:
         return []
 
-# ============ جلب البيانات (مع Rate Limit) ============
+# ============ جلب البيانات ============
 def rate_limit_forex():
     global last_forex_call
     elapsed = time.time() - last_forex_call
@@ -123,7 +124,6 @@ def compute_atr(ohlc, p=14):
                        abs(ohlc[i]["low"]-ohlc[i-1]["close"])))
     return sum(trs)/len(trs)
 
-# ============ دعم ومقاومة ============
 def detect_support_resistance(ohlc):
     h, l = find_swings(ohlc, 3)
     if not h or not l: return None, None
@@ -161,7 +161,6 @@ def analyze(ohlc, bias):
     elif sweep=="bearish_sweep": bear+=1
     if bias=="bullish": bull+=1
     elif bias=="bearish": bear+=1
-    # Premium/Discount
     if zone == "discount": bull+=1
     elif zone == "premium": bear+=1
 
@@ -169,7 +168,7 @@ def analyze(ohlc, bias):
     elif bear>bull: sig, score = "SELL", bear
     else: sig, score = "HOLD", 0
 
-    total_tools = 7  # MSS + OB + FVG + Sweep + Bias + Premium/Discount + Support/Resistance
+    total_tools = 7
     strength = int((score / total_tools) * 100)
 
     entry = sl = tp = None
@@ -187,6 +186,7 @@ def analyze(ohlc, bias):
 
 # ============ معالجة أوامر تيليغرام ============
 def handle_command(text, chat_id):
+    global skip_auto_until
     t = text.strip().upper().rstrip("/")
     if not t.startswith("/"):
         t = "/" + t
@@ -233,13 +233,16 @@ def handle_command(text, chat_id):
             tg_send(msg, chat_id)
         except Exception as e:
             tg_send(f"❌ خطأ: {e}", chat_id)
+        skip_auto_until = time.time() + 60
         return
 
     tg_send("🤔 أمر غير مفهوم. اكتب /help", chat_id)
 
 # ============ الفحص التلقائي المخفف ============
 def auto_scan():
-    global scan_index, last_scan_time
+    global scan_index, last_scan_time, skip_auto_until
+    if time.time() < skip_auto_until:
+        return
     watched = [
         ("EURUSD", "forex", "15m"),
         ("EURUSD", "forex", "1h"),
