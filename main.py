@@ -2,26 +2,34 @@ import streamlit as st
 import urllib.request
 import json
 import time
+import os
 from datetime import datetime, timezone
 from streamlit_autorefresh import st_autorefresh
 
 st.set_page_config(page_title="محلل ICT التلقائي", page_icon="📊", layout="wide")
 st.title("📊 محلل ICT — إشارات تلقائية كل شمعة")
 
-# ============ المفاتيح ============
 TWELVEDATA_KEY = "30b3272d80dc4a12871f83ab08e70cbf"
 TELEGRAM_TOKEN = "9024856940:AAHYfU7ooCqOlZMemsIFPHD-uc7jnJOgK-I"
-TELEGRAM_CHAT_ID = ""  # ⚠️ ضع رقم Chat ID هنا
+TELEGRAM_CHAT_ID = "5815095690"
 
-# ============ إعدادات التحديث ============
-# كل 5 ثواني يفحص Streamlit هل أغلقت شمعة جديدة
 st_autorefresh(interval=5000, key="autorefresh")
 
-# ============ قوائم الأزواج والفريمات ============
 FOREX_MAP = {"EUR/USD": "EUR/USD", "EUR/CHF": "EUR/CHF", "AUD/USD": "AUD/USD"}
 CRYPTO_MAP = {"BTC/USD": "bitcoin", "ETH/USD": "ethereum", "XRP/USD": "ripple", "SOL/USD": "solana"}
 CRYPTO_TF_MAP = {"1min": "1m", "5min": "5m", "15min": "15m", "1h": "1h", "1day": "1d"}
 TF_SECONDS = {"1min": 60, "5min": 300, "15min": 900, "1h": 3600, "1day": 86400}
+
+# ============ قراءة/كتابة آخر شمعة مرسلة ============
+def load_sent():
+    if os.path.exists("sent.json"):
+        with open("sent.json", "r") as f:
+            return json.load(f)
+    return {}
+
+def save_sent(data):
+    with open("sent.json", "w") as f:
+        json.dump(data, f)
 
 # ============ جلب البيانات ============
 @st.cache_data(ttl=300, show_spinner=False)
@@ -50,12 +58,12 @@ def get_crypto_ohlc(coin_id, interval, limit=100):
 
 # ============ أدوات ICT ============
 def find_swings(ohlc, lb=2):
-    highs, lows = [], []
+    h, l = [], []
     for i in range(lb, len(ohlc)-lb):
         w = ohlc[i-lb:i+lb+1]
-        if ohlc[i]["high"] == max(c["high"] for c in w): highs.append((i, ohlc[i]["high"]))
-        if ohlc[i]["low"] == min(c["low"] for c in w): lows.append((i, ohlc[i]["low"]))
-    return highs, lows
+        if ohlc[i]["high"] == max(c["high"] for c in w): h.append((i, ohlc[i]["high"]))
+        if ohlc[i]["low"] == min(c["low"] for c in w): l.append((i, ohlc[i]["low"]))
+    return h, l
 
 def htf_bias(ohlc):
     h, l = find_swings(ohlc)
@@ -144,10 +152,7 @@ def analyze(ohlc, bias):
                 tp = entry - 2*(sl-entry)
     return sig, strength, entry, sl, tp
 
-# ============ إرسال تيليغرام ============
 def send_telegram(text):
-    if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
-        return False
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
     data = json.dumps({"chat_id": TELEGRAM_CHAT_ID, "text": text, "parse_mode": "Markdown"}).encode()
     req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
@@ -155,35 +160,35 @@ def send_telegram(text):
         with urllib.request.urlopen(req, timeout=15) as r:
             return r.status == 200
     except Exception as e:
-        print("tg error:", e)
+        st.error(f"خطأ في الإرسال: {e}")
         return False
 
-# ============ واجهة Streamlit ============
+# ============ الشريط الجانبي ============
 with st.sidebar:
     st.header("⚙️ الإعدادات")
     selected_name = st.selectbox("اختر الزوج", list(FOREX_MAP.keys()) + list(CRYPTO_MAP.keys()))
     selected_tfs = st.multiselect("اختر الفريمات", list(TF_SECONDS.keys()), default=["15min", "1h"])
     auto_mode = st.checkbox("🔁 تشغيل الإرسال التلقائي", value=True)
 
+    if st.button("🧪 إرسال اختبار لتيليغرام"):
+        if send_telegram(f"🧪 اختبار من Streamlit — {datetime.now(timezone.utc).strftime('%H:%M UTC')}"):
+            st.success("✅ وصلت الرسالة إلى تيليغرام!")
+        else:
+            st.error("❌ فشل الإرسال — تحقق من التوكن و Chat ID")
+
 kind = "forex" if selected_name in FOREX_MAP else "crypto"
 symbol_id = FOREX_MAP.get(selected_name) or CRYPTO_MAP[selected_name]
 
 # ============ منطق الإرسال التلقائي ============
-if "last_sent" not in st.session_state:
-    st.session_state.last_sent = {}
-
+sent_data = load_sent()
 now = time.time()
 
 for tf in selected_tfs:
     period = TF_SECONDS[tf]
-    # وقت بداية الشمعة الحالية (floored)
     candle_start = now - (now % period)
+    key = f"{selected_name}_{tf}"
 
-    last_key = f"{selected_name}_{tf}"
-    last_sent_candle = st.session_state.last_sent.get(last_key, 0)
-
-    # إذا الشمعة الجديدة بدأت (يعني الشمعة السابقة أغلقت)
-    if auto_mode and candle_start > last_sent_candle:
+    if auto_mode and sent_data.get(key, 0) < candle_start:
         try:
             if kind == "forex":
                 ohlc = get_forex_ohlc(symbol_id, tf)
@@ -194,18 +199,18 @@ for tf in selected_tfs:
             bias = htf_bias(daily)
             sig, strength, entry, sl, tp = analyze(ohlc, bias)
 
-            # سجل الشمعة الحالية كمرسلة
-            st.session_state.last_sent[last_key] = candle_start
+            sent_data[key] = candle_start
+            save_sent(sent_data)
 
-            msg = f"📊 *تحليل تلقائي* — {selected_name} ({tf})\n"
+            msg = f"📊 *إشارة تلقائية* — {selected_name} ({tf})\n"
             msg += f"🕐 {datetime.now(timezone.utc).strftime('%H:%M UTC')}\n"
             msg += f"Bias: {bias}\n"
             msg += f"الإشارة: *{sig}* ({strength}%)\n"
             if entry:
                 msg += f"الدخول: `{entry:.5f}`\nST: `{sl:.5f}`\nTP: `{tp:.5f}`"
-            st.success(f"✅ أُرسلت إشارة {selected_name} ({tf}): {sig} ({strength}%)")
             send_telegram(msg)
+            st.success(f"✅ أُرسلت إشارة {selected_name} ({tf}): {sig} ({strength}%)")
         except Exception as e:
             st.error(f"خطأ في {tf}: {e}")
 
-st.info("🔄 البوت يعمل تلقائياً. كلما أغلقت شمعة جديدة للفريم المختار، ستُرسل إشارة إلى تيليغرام.")
+st.info("🔄 البوت يعمل تلقائياً. ابقَ في الصفحة.")
