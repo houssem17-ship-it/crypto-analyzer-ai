@@ -41,21 +41,24 @@ def tg_get_updates(offset):
 def rate_limit_forex():
     global last_forex_call
     elapsed = time.time() - last_forex_call
-    if elapsed < 8:
-        time.sleep(8 - elapsed)
+    if elapsed < 10:
+        time.sleep(10 - elapsed)
     last_forex_call = time.time()
 
 def get_forex_ohlc(symbol, interval):
     rate_limit_forex()
     url = (f"https://api.twelvedata.com/time_series?symbol={symbol}"
            f"&interval={interval}&outputsize=60&apikey={TWELVEDATA_KEY}")
-    with urllib.request.urlopen(url, timeout=20) as r:
-        data = json.loads(r.read().decode())
-    if "values" not in data:
-        raise Exception(data.get("message", "Error"))
-    return [{"open": float(v["open"]), "high": float(v["high"]),
-             "low": float(v["low"]), "close": float(v["close"])}
-            for v in reversed(data["values"])]
+    try:
+        with urllib.request.urlopen(url, timeout=20) as r:
+            data = json.loads(r.read().decode())
+        if "values" not in data:
+            raise Exception(data.get("message", "Error"))
+        return [{"open": float(v["open"]), "high": float(v["high"]),
+                 "low": float(v["low"]), "close": float(v["close"])}
+                for v in reversed(data["values"])]
+    finally:
+        last_forex_call = time.time()  # تحديث الوقت حتى في حالة الخطأ
 
 def get_crypto_ohlc(coin_id, interval):
     days_map = {"1m": 1, "5m": 1, "15m": 1, "1h": 2, "1d": 30}
