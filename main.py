@@ -1,50 +1,61 @@
-import streamlit as st
 import urllib.request
 import json
 import time
 from datetime import datetime, timezone
-from streamlit_autorefresh import st_autorefresh
-
-st.set_page_config(page_title="محلل ICT التلقائي", page_icon="📊", layout="wide")
-st.title("📊 محلل ICT — إشارات تلقائية كل شمعة")
 
 TWELVEDATA_KEY = "30b3272d80dc4a12871f83ab08e70cbf"
 TELEGRAM_TOKEN = "9024856940:AAHYfU7ooCqOlZMemsIFPHD-uc7jnJOgK-I"
-TELEGRAM_CHAT_ID = "5815095690"
+CHAT_ID = "5815095690"
 
-st_autorefresh(interval=5000, key="autorefresh")
+FOREX_MAP = {"EURUSD": "EUR/USD", "EURCHF": "EUR/CHF", "AUDUSD": "AUD/USD"}
+CRYPTO_MAP = {"BTC": "bitcoin", "ETH": "ethereum", "XRP": "ripple", "SOL": "solana"}
+CRYPTO_TF_MAP = {"1m": "1m", "5m": "5m", "15m": "15m", "1h": "1h", "1d": "1d"}
+TF_SECONDS = {"1m": 60, "5m": 300, "15m": 900, "1h": 3600, "1d": 86400}
 
-FOREX_MAP = {"EUR/USD": "EUR/USD", "EUR/CHF": "EUR/CHF", "AUD/USD": "AUD/USD"}
-CRYPTO_MAP = {"BTC/USD": "bitcoin", "ETH/USD": "ethereum", "XRP/USD": "ripple", "SOL/USD": "solana"}
-CRYPTO_TF_MAP = {"1min": "1m", "5min": "5m", "15min": "15m", "1h": "1h", "1day": "1d"}
-TF_SECONDS = {"1min": 60, "5min": 300, "15min": 900, "1h": 3600, "1day": 86400}
+last_sent = {}
 
-# ============ جلب البيانات ============
-@st.cache_data(ttl=300, show_spinner=False)
-def get_forex_ohlc(symbol, interval, limit=100):
-    time.sleep(8)
+
+def tg_send(text, chat_id=CHAT_ID):
+    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
+    data = json.dumps({"chat_id": chat_id, "text": text, "parse_mode": "Markdown"}).encode()
+    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=15):
+            pass
+    except Exception as e:
+        print("tg_send error:", e)
+
+
+def tg_get_updates(offset):
+    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/getUpdates?offset={offset}&timeout=10"
+    try:
+        with urllib.request.urlopen(url, timeout=20) as r:
+            return json.loads(r.read().decode()).get("result", [])
+    except Exception:
+        return []
+
+
+def get_forex_ohlc(symbol, interval):
     url = (f"https://api.twelvedata.com/time_series?symbol={symbol}"
-           f"&interval={interval}&outputsize={limit}&apikey={TWELVEDATA_KEY}")
+           f"&interval={interval}&outputsize=60&apikey={TWELVEDATA_KEY}")
     with urllib.request.urlopen(url, timeout=20) as r:
         data = json.loads(r.read().decode())
     if "values" not in data:
-        raise Exception(data.get("message", "خطأ"))
+        raise Exception(data.get("message", "Error"))
     return [{"open": float(v["open"]), "high": float(v["high"]),
-             "low": float(v["low"]), "close": float(v["close"]),
-             "time": v["datetime"]} for v in reversed(data["values"])]
+             "low": float(v["low"]), "close": float(v["close"])}
+            for v in reversed(data["values"])]
 
-@st.cache_data(ttl=300, show_spinner=False)
-def get_crypto_ohlc(coin_id, interval, limit=100):
-    time.sleep(2)
+
+def get_crypto_ohlc(coin_id, interval):
     days_map = {"1m": 1, "5m": 1, "15m": 1, "1h": 2, "1d": 30}
     days = days_map.get(interval, 2)
     url = f"https://api.coingecko.com/api/v3/coins/{coin_id}/ohlc?vs_currency=usd&days={days}"
     with urllib.request.urlopen(url, timeout=20) as r:
         raw = json.loads(r.read().decode())
-    return [{"open": c[1], "high": c[2], "low": c[3],
-             "close": c[4], "time": str(c[0])} for c in raw][-limit:]
+    return [{"open": c[1], "high": c[2], "low": c[3], "close": c[4]} for c in raw]
 
-# ============ أدوات ICT ============
+
 def find_swings(ohlc, lb=2):
     h, l = [], []
     for i in range(lb, len(ohlc)-lb):
@@ -53,12 +64,14 @@ def find_swings(ohlc, lb=2):
         if ohlc[i]["low"] == min(c["low"] for c in w): l.append((i, ohlc[i]["low"]))
     return h, l
 
+
 def htf_bias(ohlc):
     h, l = find_swings(ohlc)
     if len(h)<2 or len(l)<2: return "neutral"
     if h[-1][1]>h[-2][1] and l[-1][1]>l[-2][1]: return "bullish"
     if h[-1][1]<h[-2][1] and l[-1][1]<l[-2][1]: return "bearish"
     return "neutral"
+
 
 def detect_mss(ohlc):
     h, l = find_swings(ohlc)
@@ -67,6 +80,7 @@ def detect_mss(ohlc):
     if c > h[-2][1]: return "bullish_mss"
     if c < l[-2][1]: return "bearish_mss"
     return None
+
 
 def detect_ob(ohlc):
     if len(ohlc)<10: return None
@@ -79,12 +93,14 @@ def detect_ob(ohlc):
             return {"type": t, "low": ob["low"], "high": ob["high"]}
     return None
 
+
 def detect_fvg(ohlc):
     if len(ohlc)<3: return None
     c0, c2 = ohlc[-3], ohlc[-1]
     if c2["low"]>c0["high"]: return {"type":"bullish_fvg","low":c0["high"],"high":c2["low"]}
     if c2["high"]<c0["low"]: return {"type":"bearish_fvg","low":c2["high"],"high":c0["low"]}
     return None
+
 
 def detect_sweep(ohlc):
     h, l = find_swings(ohlc)
@@ -94,6 +110,7 @@ def detect_sweep(ohlc):
     if last["low"]<l[-1][1] and last["close"]>l[-1][1]: return "bullish_sweep"
     return None
 
+
 def compute_atr(ohlc, p=14):
     if len(ohlc)<p+1: return None
     trs = []
@@ -102,6 +119,7 @@ def compute_atr(ohlc, p=14):
                        abs(ohlc[i]["high"]-ohlc[i-1]["close"]),
                        abs(ohlc[i]["low"]-ohlc[i-1]["close"])))
     return sum(trs)/len(trs)
+
 
 def analyze(ohlc, bias):
     mss = detect_mss(ohlc)
@@ -126,7 +144,6 @@ def analyze(ohlc, bias):
     else: sig, score = "HOLD", 0
 
     strength = int(score/5*100)
-
     entry = sl = tp = None
     if sig != "HOLD":
         atr = compute_atr(ohlc)
@@ -140,72 +157,112 @@ def analyze(ohlc, bias):
                 tp = entry - 2*(sl-entry)
     return sig, strength, entry, sl, tp
 
-def send_telegram(text):
-    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
-    data = json.dumps({"chat_id": TELEGRAM_CHAT_ID, "text": text, "parse_mode": "Markdown"}).encode()
-    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
-    try:
-        with urllib.request.urlopen(req, timeout=15) as r:
-            return r.status == 200
-    except Exception as e:
-        st.error(f"خطأ في الإرسال: {e}")
-        return False
 
-# ============ الشريط الجانبي ============
-with st.sidebar:
-    st.header("⚙️ الإعدادات")
-    selected_name = st.selectbox("اختر الزوج", list(FOREX_MAP.keys()) + list(CRYPTO_MAP.keys()))
-    selected_tfs = st.multiselect("اختر الفريمات", list(TF_SECONDS.keys()), default=["15min", "1h"])
-    auto_mode = st.checkbox("🔁 تشغيل الإرسال التلقائي", value=True)
+def handle_command(text, chat_id):
+    # تطبيع النص: إزالة أي / في النهاية، وتحويل لأحرف كبيرة
+    t = text.strip().upper().rstrip("/")
+    
+    # دعم الأوامر مع أو بدون /
+    if not t.startswith("/"):
+        t = "/" + t
 
-    if st.button("🧪 إرسال اختبار لتيليغرام"):
-        if send_telegram(f"🧪 اختبار — {datetime.now(timezone.utc).strftime('%H:%M UTC')}"):
-            st.success("✅ وصلت الرسالة!")
-        else:
-            st.error("❌ فشل الإرسال")
+    if t == "/START":
+        tg_send("👋 مرحباً! أنا بوت تحليل ICT.\n\nالأوامر:\n/analyze EURUSD 1h\n/analyze BTC 1h\n/list\n/help", chat_id)
+        return
 
-kind = "forex" if selected_name in FOREX_MAP else "crypto"
-symbol_id = FOREX_MAP.get(selected_name) or CRYPTO_MAP[selected_name]
+    if t == "/LIST":
+        tg_send("📋 الفوركس: EURUSD, EURCHF, AUDUSD\nالكريبتو: BTC, ETH, XRP, SOL", chat_id)
+        return
 
-# ============ الإرسال التلقائي (مع منع التكرار) ============
-if "last_sent" not in st.session_state:
-    st.session_state.last_sent = {}
+    if t == "/HELP":
+        tg_send("📖 الاستخدام:\n/analyze <الزوج> <الفريم>\nمثال: /analyze EURUSD 1h\nالفريمات: 1m, 5m, 15m, 1h, 1d", chat_id)
+        return
 
-now = time.time()
+    if t.startswith("/ANALYZE"):
+        parts = t.split()
+        if len(parts) < 3:
+            tg_send("⚠️ استخدم: /analyze <الزوج> <الفريم>\nمثال: /analyze EURUSD 1h", chat_id)
+            return
+        sym = parts[1].replace("/", "")  # إزالة الشرطة إذا كتبها المستخدم
+        tf = parts[2].lower()
+        # تحويل 1d إلى 1day لـ TwelveData
+        tf_fx = "1day" if tf == "1d" else tf
+        try:
+            if sym in FOREX_MAP:
+                ohlc = get_forex_ohlc(FOREX_MAP[sym], tf_fx)
+                daily = get_forex_ohlc(FOREX_MAP[sym], "1day")
+                bias = htf_bias(daily)
+            elif sym in CRYPTO_MAP:
+                ohlc = get_crypto_ohlc(CRYPTO_MAP[sym], CRYPTO_TF_MAP.get(tf, "1h"))
+                bias = htf_bias(ohlc)
+            else:
+                tg_send(f"⚠️ الزوج {sym} غير مدعوم", chat_id)
+                return
+            sig, strength, entry, sl, tp = analyze(ohlc, bias)
+            msg = f"📊 تحليل {sym} — فريم {tf}\nBias: {bias}\n\nالإشارة: *{sig}* ({strength}%)\n"
+            if entry:
+                msg += f"الدخول: `{entry:.5f}`\nST: `{sl:.5f}`\nTP: `{tp:.5f}`"
+            tg_send(msg, chat_id)
+        except Exception as e:
+            tg_send(f"❌ خطأ: {e}", chat_id)
+        return
 
-for tf in selected_tfs:
-    period = TF_SECONDS[tf]
-    candle_start = now - (now % period)
-    key = f"{selected_name}_{tf}"
+    tg_send("🤔 أمر غير مفهوم. اكتب /help", chat_id)
 
-    # منع التكرار: نتحقق أن هذه الشمعة لم تُرسل بعد
-    if auto_mode and st.session_state.last_sent.get(key) != candle_start:
+
+def auto_scan():
+    """فحص تلقائي كل شمعة للفوركس والكريبتو"""
+    watched = [
+        ("EURUSD", "forex", "15m"),
+        ("EURUSD", "forex", "1h"),
+        ("BTC", "crypto", "1h"),
+    ]
+    now = time.time()
+    for sym, kind, tf in watched:
+        period = TF_SECONDS[tf]
+        candle_start = now - (now % period)
+        key = f"{sym}_{tf}"
+        if last_sent.get(key) == candle_start:
+            continue
         try:
             if kind == "forex":
-                ohlc = get_forex_ohlc(symbol_id, tf)
-                daily = get_forex_ohlc(symbol_id, "1day")
+                ohlc = get_forex_ohlc(FOREX_MAP[sym], "1day" if tf=="1d" else tf)
+                daily = get_forex_ohlc(FOREX_MAP[sym], "1day")
+                bias = htf_bias(daily)
             else:
-                ohlc = get_crypto_ohlc(symbol_id, CRYPTO_TF_MAP[tf])
-                daily = ohlc
-            bias = htf_bias(daily)
+                ohlc = get_crypto_ohlc(CRYPTO_MAP[sym], CRYPTO_TF_MAP[tf])
+                bias = htf_bias(ohlc)
             sig, strength, entry, sl, tp = analyze(ohlc, bias)
-
-            # نسجل الشمعة كمرسلة في session_state
-            st.session_state.last_sent[key] = candle_start
-
-            # ⚠️ لا نرسل HOLD إلى تيليغرام
+            last_sent[key] = candle_start
             if sig in ("BUY", "SELL"):
-                msg = f"📊 *إشارة تلقائية* — {selected_name} ({tf})\n"
+                msg = f"📊 *إشارة تلقائية* — {sym} ({tf})\n"
                 msg += f"🕐 {datetime.now(timezone.utc).strftime('%H:%M UTC')}\n"
-                msg += f"Bias: {bias}\n"
-                msg += f"الإشارة: *{sig}* ({strength}%)\n"
+                msg += f"Bias: {bias}\nالإشارة: *{sig}* ({strength}%)\n"
                 if entry:
                     msg += f"الدخول: `{entry:.5f}`\nST: `{sl:.5f}`\nTP: `{tp:.5f}`"
-                send_telegram(msg)
-                st.success(f"✅ أُرسلت إشارة {selected_name} ({tf}): {sig} ({strength}%)")
-            else:
-                st.info(f"⚪ {selected_name} ({tf}): HOLD — لن تُرسل إلى تيليغرام")
+                tg_send(msg)
         except Exception as e:
-            st.error(f"خطأ في {tf}: {e}")
+            print("scan error:", e)
 
-st.info("🔄 البوت يعمل تلقائياً. كلما أغلقت شمعة جديدة وكانت الإشارة BUY أو SELL، ستصلك رسالة تيليغرام.")
+
+def main():
+    print("Bot started...")
+    offset = 0
+    while True:
+        try:
+            updates = tg_get_updates(offset)
+            for upd in updates:
+                offset = upd["update_id"] + 1
+                msg = upd.get("message", {})
+                text = msg.get("text", "")
+                chat_id = msg.get("chat", {}).get("id")
+                if text and chat_id:
+                    handle_command(text, chat_id)
+            auto_scan()
+        except Exception as e:
+            print("main error:", e)
+        time.sleep(3)
+
+
+if __name__ == "__main__":
+    main()
