@@ -5,14 +5,38 @@ import time
 from datetime import datetime, timezone
 
 st.set_page_config(page_title="محلل ICT الاحترافي", page_icon="📊", layout="wide")
-st.title("📊 محلل العملات — مدرسة ICT + إشارات Buy/Sell")
+st.title("📊 محلل العملات — ICT + إشارات مع Entry / SL / TP")
+
+# ============ قراءة المفاتيح المحفوظة ============
+def load_secret(key, default=""):
+    try:
+        return st.secrets[key]
+    except Exception:
+        return default
+
+twelvedata_key_saved = load_secret("TWELVEDATA_KEY")
+telegram_token_saved = load_secret("TELEGRAM_TOKEN")
+telegram_chat_saved = load_secret("TELEGRAM_CHAT_ID")
 
 # ============ الشريط الجانبي ============
 with st.sidebar:
     st.header("⚙️ الإعدادات")
-    twelvedata_key = st.text_input("مفتاح TwelveData", type="password")
-    telegram_token = st.text_input("توكن بوت تيليغرام (اختياري)", type="password")
-    telegram_chat = st.text_input("Chat ID (اختياري)", type="password")
+
+    with st.expander("🔑 المفاتيح (محفوظة مسبقاً)", expanded=False):
+        if twelvedata_key_saved:
+            st.success("✅ مفتاح TwelveData محفوظ")
+        if telegram_token_saved:
+            st.success("✅ توكن تيليغرام محفوظ")
+        if telegram_chat_saved:
+            st.success("✅ Chat ID محفوظ")
+
+        twelvedata_key_input = st.text_input("مفتاح TwelveData (يدوي)", type="password")
+        telegram_token_input = st.text_input("توكن تيليغرام (يدوي)", type="password")
+        telegram_chat_input = st.text_input("Chat ID (يدوي)", type="password")
+
+    twelvedata_key = twelvedata_key_saved or twelvedata_key_input
+    telegram_token = telegram_token_saved or telegram_token_input
+    telegram_chat = telegram_chat_saved or telegram_chat_input
 
     st.markdown("---")
     st.header("🎯 اختيار الزوج")
@@ -31,18 +55,14 @@ with st.sidebar:
     st.markdown("---")
     st.header("⏱️ الفريمات الزمنية")
     available_tfs = ["1min", "5min", "15min", "1h", "1day"]
-    selected_tfs = st.multiselect(
-        "اختر الفريمات",
-        available_tfs,
-        default=["15min", "1h"]
-    )
+    selected_tfs = st.multiselect("اختر الفريمات", available_tfs, default=["15min", "1h"])
 
 CRYPTO_TF_MAP = {"1min": "1m", "5min": "5m", "15min": "15m", "1h": "1h", "1day": "1d"}
 
-# ============ جلب البيانات مع حماية من 429 ============
+# ============ جلب البيانات ============
 @st.cache_data(ttl=300, show_spinner=False)
 def get_forex_ohlc(symbol, interval, key, limit=100):
-    time.sleep(8)  # احترام حد 8 طلبات/دقيقة
+    time.sleep(8)
     url = (f"https://api.twelvedata.com/time_series?symbol={symbol}"
            f"&interval={interval}&outputsize={limit}&apikey={key}")
     try:
@@ -65,7 +85,7 @@ def get_forex_ohlc(symbol, interval, key, limit=100):
 
 @st.cache_data(ttl=300, show_spinner=False)
 def get_crypto_ohlc(coin_id, interval, limit=100):
-    time.sleep(2)  # تخفيف الضغط على CoinGecko
+    time.sleep(2)
     days_map = {"1m": 1, "5m": 1, "15m": 1, "1h": 2, "1d": 30}
     days = days_map.get(interval, 2)
     url = (f"https://api.coingecko.com/api/v3/coins/{coin_id}/ohlc"
@@ -97,18 +117,14 @@ def find_swings(ohlc, lookback=3):
 
 def htf_bias(ohlc):
     highs, lows = find_swings(ohlc, 2)
-    if len(highs) < 2 or len(lows) < 2:
-        return "neutral"
-    if highs[-1][1] > highs[-2][1] and lows[-1][1] > lows[-2][1]:
-        return "bullish"
-    if highs[-1][1] < highs[-2][1] and lows[-1][1] < lows[-2][1]:
-        return "bearish"
+    if len(highs) < 2 or len(lows) < 2: return "neutral"
+    if highs[-1][1] > highs[-2][1] and lows[-1][1] > lows[-2][1]: return "bullish"
+    if highs[-1][1] < highs[-2][1] and lows[-1][1] < lows[-2][1]: return "bearish"
     return "neutral"
 
 def premium_discount(ohlc):
     highs, lows = find_swings(ohlc, 3)
-    if not highs or not lows:
-        return None
+    if not highs or not lows: return None
     rh, rl = highs[-1][1], lows[-1][1]
     mid = (rh + rl) / 2
     return {"zone": "premium" if ohlc[-1]["close"] > mid else "discount",
@@ -116,8 +132,7 @@ def premium_discount(ohlc):
 
 def detect_mss(ohlc):
     highs, lows = find_swings(ohlc, 2)
-    if len(highs) < 2 or len(lows) < 2:
-        return None
+    if len(highs) < 2 or len(lows) < 2: return None
     close = ohlc[-1]["close"]
     if close > highs[-2][1]: return "bullish_mss"
     if close < lows[-2][1]: return "bearish_mss"
@@ -160,54 +175,70 @@ def current_killzone():
     if 0 <= h < 3: return "Asia Killzone"
     return "خارج الجلسات"
 
-# ============ حساب الإشارة والقوة ============
+# ============ حساب ATR + الأسعار ============
+def compute_atr(ohlc, period=14):
+    if len(ohlc) < period + 1: return None
+    trs = []
+    for i in range(1, period + 1):
+        high = ohlc[i]["high"]
+        low = ohlc[i]["low"]
+        prev_close = ohlc[i - 1]["close"]
+        tr = max(high - low, abs(high - prev_close), abs(low - prev_close))
+        trs.append(tr)
+    return sum(trs) / len(trs) if trs else None
+
 def compute_signal(bias, mss, ob, fvg, sweep, zone):
-    """يرجع: (الإشارة، القوة %)"""
-    score = 0
-    max_score = 5
-
-    bull_votes = 0
-    bear_votes = 0
-
-    # 1) MSS
+    bull_votes, bear_votes = 0, 0
     if mss == "bullish_mss": bull_votes += 1
     elif mss == "bearish_mss": bear_votes += 1
-
-    # 2) Order Block
     if ob and ob["type"] == "bullish_ob": bull_votes += 1
     elif ob and ob["type"] == "bearish_ob": bear_votes += 1
-
-    # 3) FVG
     if fvg and fvg["type"] == "bullish_fvg": bull_votes += 1
     elif fvg and fvg["type"] == "bearish_fvg": bear_votes += 1
-
-    # 4) Sweep
     if sweep == "bullish_sweep": bull_votes += 1
     elif sweep == "bearish_sweep": bear_votes += 1
-
-    # 5) Bias
     if bias == "bullish": bull_votes += 1
     elif bias == "bearish": bear_votes += 1
 
-    # تحديد الإشارة
     if bull_votes > bear_votes:
-        signal = "BUY 🟢"
-        score = bull_votes
+        signal, score = "BUY", bull_votes
     elif bear_votes > bull_votes:
-        signal = "SELL 🔴"
-        score = bear_votes
+        signal, score = "SELL", bear_votes
     else:
-        signal = "HOLD ⚪"
-        score = 0
+        signal, score = "HOLD", 0
 
-    # تعديل بسيط حسب المنطقة (Premium/Discount)
-    if zone == "discount" and "BUY" in signal: score = min(score + 1, max_score)
-    if zone == "premium" and "SELL" in signal: score = min(score + 1, max_score)
-    if zone == "premium" and "BUY" in signal: score = max(score - 1, 0)
-    if zone == "discount" and "SELL" in signal: score = max(score - 1, 0)
+    max_score = 5
+    if zone == "discount" and signal == "BUY": score = min(score + 1, max_score)
+    if zone == "premium" and signal == "SELL": score = min(score + 1, max_score)
+    if zone == "premium" and signal == "BUY": score = max(score - 1, 0)
+    if zone == "discount" and signal == "SELL": score = max(score - 1, 0)
 
     strength = int((score / max_score) * 100)
-    return signal, strength, bull_votes, bear_votes
+    return signal, strength
+
+def compute_levels(signal, ohlc, ob=None, fvg=None):
+    if signal == "HOLD": return None, None, None
+    current = ohlc[-1]["close"]
+    atr = compute_atr(ohlc, 14)
+    if atr is None: return None, None, None
+
+    entry = current
+    if signal == "BUY":
+        if ob and ob["type"] == "bullish_ob" and ob["high"] <= current:
+            entry = ob["high"]
+        elif fvg and fvg["type"] == "bullish_fvg" and fvg["high"] <= current:
+            entry = fvg["high"]
+        sl = entry - (1.5 * atr)
+        tp = entry + (2 * (entry - sl))
+    else:  # SELL
+        if ob and ob["type"] == "bearish_ob" and ob["low"] >= current:
+            entry = ob["low"]
+        elif fvg and fvg["type"] == "bearish_fvg" and fvg["low"] >= current:
+            entry = fvg["low"]
+        sl = entry + (1.5 * atr)
+        tp = entry - (2 * (sl - entry))
+
+    return round(entry, 5), round(sl, 5), round(tp, 5)
 
 # ============ التحليل ============
 def analyze_timeframe(ohlc, bias):
@@ -218,7 +249,8 @@ def analyze_timeframe(ohlc, bias):
     pd = premium_discount(ohlc)
     zone = pd["zone"] if pd else "—"
 
-    signal, strength, bull, bear = compute_signal(bias, mss, ob, fvg, sweep, zone)
+    signal, strength = compute_signal(bias, mss, ob, fvg, sweep, zone)
+    entry, sl, tp = compute_levels(signal, ohlc, ob, fvg)
 
     details = []
     if mss: details.append(mss)
@@ -230,9 +262,10 @@ def analyze_timeframe(ohlc, bias):
         "الإشارة": signal,
         "القوة": f"{strength}%",
         "المنطقة": zone,
-        "التفاصيل": " | ".join(details) if details else "—",
-        "أصوات صعود": bull,
-        "أصوات هبوط": bear
+        "الدخول": entry if entry else "—",
+        "SL": sl if sl else "—",
+        "TP": tp if tp else "—",
+        "التفاصيل": " | ".join(details) if details else "—"
     }
 
 # ============ الواجهة ============
@@ -244,7 +277,6 @@ if st.button("🚀 بدء التحليل", type="primary"):
     elif not selected_tfs:
         st.warning("⚠️ اختر فريماً واحداً على الأقل")
     else:
-        # جلب Bias اليومي أولاً
         with st.spinner(f"جلب الاتجاه اليومي لـ {selected_name}..."):
             try:
                 if kind == "forex":
@@ -283,38 +315,53 @@ if st.button("🚀 بدء التحليل", type="primary"):
                     r["الفريم"] = tf
                     results.append(r)
 
-                    # توقع الشمعة القادمة
-                    next_candle = "⏳ القادمة"
-                    full_report.append(
-                        f"[{tf}] {r['الإشارة']} | القوة: {r['القوة']} | "
-                        f"المنطقة: {r['المنطقة']} | {r['التفاصيل']} → توقع {next_candle}"
-                    )
+                    if r["الإشارة"] in ("BUY", "SELL"):
+                        full_report.append(
+                            f"[{tf}] {r['الإشارة']} بقوة {r['القوة']} | "
+                            f"الدخول: {r['الدخول']} | SL: {r['SL']} | TP: {r['TP']}"
+                        )
+                    else:
+                        full_report.append(f"[{tf}] HOLD — لا إشارة واضحة")
+
                 except Exception as e:
                     st.error(f"خطأ في فريم {tf}: {e}")
 
         if results:
-            # جدول النتائج
             table_data = []
             for r in results:
                 table_data.append({
                     "الفريم": r["الفريم"],
-                    "الإشارة للشمعة القادمة": r["الإشارة"],
-                    "القوة %": r["القوة"],
+                    "الإشارة": r["الإشارة"],
+                    "القوة": r["القوة"],
                     "المنطقة": r["المنطقة"],
+                    "الدخول": r["الدخول"],
+                    "ST (وقف الخسارة)": r["SL"],
+                    "TP (الهدف)": r["TP"],
                     "التفاصيل": r["التفاصيل"]
                 })
             st.table(table_data)
 
-            # عرض التوقع النهائي لكل فريم بشكل واضح
-            st.markdown("### 🎯 توقع الشمعة القادمة لكل فريم")
+            st.markdown("### 🎯 التوصية للشمعة القادمة")
             for r in results:
-                color = "🟢" if "BUY" in r["الإشارة"] else ("🔴" if "SELL" in r["الإشارة"] else "⚪")
-                st.markdown(
-                    f"{color} **فريم {r['الفريم']}** → الإشارة: **{r['الإشارة']}** "
-                    f"بقوة **{r['القوة']}** (المنطقة: {r['المنطقة']})"
-                )
+                if r["الإشارة"] == "BUY":
+                    st.success(
+                        f"🟢 **فريم {r['الفريم']} — BUY** | قوة {r['القوة']}\n\n"
+                        f"- **الدخول:** {r['الدخول']}\n"
+                        f"- **ST:** {r['SL']}\n"
+                        f"- **TP:** {r['TP']}\n"
+                        f"- المنطقة: {r['المنطقة']} | {r['التفاصيل']}"
+                    )
+                elif r["الإشارة"] == "SELL":
+                    st.error(
+                        f"🔴 **فريم {r['الفريم']} — SELL** | قوة {r['القوة']}\n\n"
+                        f"- **الدخول:** {r['الدخول']}\n"
+                        f"- **ST:** {r['SL']}\n"
+                        f"- **TP:** {r['TP']}\n"
+                        f"- المنطقة: {r['المنطقة']} | {r['التفاصيل']}"
+                    )
+                else:
+                    st.info(f"⚪ فريم {r['الفريم']} — HOLD")
 
-            # زر الإرسال لتيليغرام
             st.markdown("---")
             if st.button("📤 إرسال التقرير إلى تيليغرام"):
                 if not telegram_token or not telegram_chat:
