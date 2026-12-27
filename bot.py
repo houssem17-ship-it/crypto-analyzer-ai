@@ -3,45 +3,39 @@ import json
 import time
 import os
 from datetime import datetime, timezone
-from tvDatafeed import TvDatafeed, Interval
 
 TELEGRAM_TOKEN = "9024856940:AAHYfU7ooCqOlZMemsIFPHD-uc7jnJOgK-I"
 CHAT_ID = "5815095690"
+TWELVEDATA_KEY = "30b3272d80dc4a12871f83ab08e70cbf"
 
-# اختياري: إذا واجهت قيوداً على الرموز، املأ هذين الحقلين بحساب TradingView
-TV_USERNAME = ""
-TV_PASSWORD = ""
-
-# ============ إعداد TradingView ============
-if TV_USERNAME and TV_PASSWORD:
-    tv = TvDatafeed(TV_USERNAME, TV_PASSWORD)
-else:
-    tv = TvDatafeed()  # وضع بدون تسجيل دخول (قد يكون محدوداً)
-
-# جدول الرموز: الاسم المختصر -> (رمز TradingView، البورصة)
-TV_SYMBOLS = {
-    "EURUSD": ("EURUSD", "FX"),
-    "EURCHF": ("EURCHF", "FX"),
-    "AUDUSD": ("AUDUSD", "FX"),
-    "XAUUSD": ("XAUUSD", "OANDA"),  # الذهب
-    "BTC": ("BTCUSDT", "BINANCE"),
-    "ETH": ("ETHUSDT", "BINANCE"),
-    "XRP": ("XRPUSDT", "BINANCE"),
-    "SOL": ("SOLUSDT", "BINANCE"),
+# ============ إعدادات الأزواج ============
+# الفوركس والذهب (TwelveData)
+FOREX_SYMBOLS = {
+    "EURUSD": "EUR/USD",
+    "EURCHF": "EUR/CHF",
+    "AUDUSD": "AUD/USD",
+    "XAUUSD": "XAU/USD",
+}
+# العملات الرقمية (Binance)
+CRYPTO_SYMBOLS = {
+    "BTC": "BTCUSDT",
+    "ETH": "ETHUSDT",
+    "XRP": "XRPUSDT",
+    "SOL": "SOLUSDT",
 }
 
-# تحويل الفريمات الداخلية إلى فريمات TradingView
-TV_INTERVALS = {
-    "1m": Interval.in_1_minute,
-    "5m": Interval.in_5_minute,
-    "15m": Interval.in_15_minute,
-    "1h": Interval.in_1_hour,
-    "1d": Interval.in_daily,
-}
+# تحويل الفريمات إلى صيغة TwelveData
+FOREX_TF_MAP = {"1m": "1min", "5m": "5min", "15m": "15min", "1h": "1h", "1d": "1day"}
+# تحويل الفريمات إلى صيغة Binance
+BINANCE_TF_MAP = {"1m": "1m", "5m": "5m", "15m": "15m", "1h": "1h", "1d": "1d"}
 TF_SECONDS = {"1m": 60, "5m": 300, "15m": 900, "1h": 3600, "1d": 86400}
 
 MIN_STRENGTH = 60
 STATE_FILE = "state.json"
+last_forex_call = 0
+skip_auto_until = 0
+scan_index = 0
+last_scan_time = 0
 
 # ============ حفظ واسترجاع الحالة ============
 def load_state():
@@ -85,24 +79,47 @@ def tg_get_updates(offset):
     except Exception:
         return []
 
-# ============ جلب البيانات من TradingView ============
-def get_tv_ohlc(sym_key, tf_key, n_bars=60):
-    """جلب شموع OHLC من TradingView وإرجاعها كقائمة قواميس."""
-    tv_symbol, exchange = TV_SYMBOLS[sym_key]
-    interval = TV_INTERVALS[tf_key]
-    df = tv.get_hist(symbol=tv_symbol, exchange=exchange, interval=interval, n_bars=n_bars)
-    if df is None or len(df) == 0:
-        raise Exception(f"لا توجد بيانات لـ {sym_key} على {tf_key}")
+# ============ جلب البيانات ============
+def rate_limit_forex():
+    global last_forex_call
+    elapsed = time.time() - last_forex_call
+    if elapsed < 10:
+        time.sleep(10 - elapsed)
+    last_forex_call = time.time()
 
+def get_forex_ohlc(symbol, interval):
+    """TwelveData: interval بصيغة 1min, 5min, 15min, 1h, 1day"""
+    global last_forex_call
+    rate_limit_forex()
+    url = (f"https://api.twelvedata.com/time_series?symbol={symbol}"
+           f"&interval={interval}&outputsize=60&apikey={TWELVEDATA_KEY}")
+    try:
+        with urllib.request.urlopen(url, timeout=20) as r:
+            data = json.loads(r.read().decode())
+        if "values" not in data:
+            raise Exception(data.get("message", "Error"))
+        candles = [{"open": float(v["open"]), "high": float(v["high"]),
+                    "low": float(v["low"]), "close": float(v["close"])}
+                   for v in reversed(data["values"])]
+        return candles[:-1]  # الشموع المغلقة فقط
+    finally:
+        last_forex_call = time.time()
+
+def get_binance_ohlc(symbol, interval):
+    """Binance: interval بصيغة 1m, 5m, 15m, 1h, 1d"""
+    url = (f"https://api.binance.com/api/v3/klines?symbol={symbol}"
+           f"&interval={interval}&limit=60")
+    with urllib.request.urlopen(url, timeout=20) as r:
+        data = json.loads(r.read().decode())
     candles = []
-    for _, row in df.iterrows():
+    for k in data:
         candles.append({
-            "open": float(row["open"]),
-            "high": float(row["high"]),
-            "low": float(row["low"]),
-            "close": float(row["close"]),
+            "open": float(k[1]),
+            "high": float(k[2]),
+            "low": float(k[3]),
+            "close": float(k[4]),
         })
-    return candles[:-1]  # حذف آخر شمعة (غير مكتملة)
+    return candles[:-1]  # حذف آخر شمعة غير مكتملة
 
 # ============ أدوات ICT (كما هي) ============
 def find_swings(ohlc, lb=2):
@@ -224,12 +241,15 @@ def analyze(ohlc, bias):
     return sig, strength, entry, sl, tp, zone, sup, res
 
 # ============ Bias مع Cache ============
-def get_bias(sym_key):
+def get_bias(sym_key, kind):
     cache = state["bias_cache"].get(sym_key)
     now = time.time()
     if cache and (now - cache["ts"] < 6 * 3600):
         return cache["bias"]
-    daily = get_tv_ohlc(sym_key, "1d", n_bars=60)
+    if kind == "forex":
+        daily = get_forex_ohlc(FOREX_SYMBOLS[sym_key], "1day")
+    else:
+        daily = get_binance_ohlc(CRYPTO_SYMBOLS[sym_key], "1d")
     bias = htf_bias(daily)
     state["bias_cache"][sym_key] = {"ts": now, "bias": bias}
     save_state()
@@ -243,12 +263,14 @@ def handle_command(text, chat_id):
         t = "/" + t
 
     if t == "/START":
-        tg_send("👋 مرحباً! أنا بوت تحليل ICT (بيانات TradingView).\n\n"
+        tg_send("👋 مرحباً! أنا بوت تحليل ICT.\n\n"
                 "/analyze EURUSD 15m\n/analyze XAUUSD 1h\n/analyze BTC 1h\n/list\n/help", chat_id)
         return
 
     if t == "/LIST":
-        tg_send("📋 الأزواج المتاحة:\nEURUSD, EURCHF, AUDUSD, XAUUSD (الذهب)\nBTC, ETH, XRP, SOL", chat_id)
+        tg_send("📋 الأزواج المتاحة:\n"
+                "الفوركس والذهب:\nEURUSD, EURCHF, AUDUSD, XAUUSD\n\n"
+                "العملات الرقمية:\nBTC, ETH, XRP, SOL", chat_id)
         return
 
     if t == "/HELP":
@@ -263,22 +285,25 @@ def handle_command(text, chat_id):
             tg_send("⚠️ استخدم: /analyze <الزوج> <الفريم>\nمثال: /analyze XAUUSD 15m", chat_id)
             return
         sym = parts[1].replace("/", "").upper()
-        if sym in ("XAU", "GOLD", "XAUD"): sym = "XAUUSD"
+        if sym in ("XAU", "GOLD"): sym = "XAUUSD"
         tf = parts[2].lower()
         if tf in ("15min",): tf = "15m"
         elif tf in ("5min",): tf = "5m"
         elif tf in ("1min",): tf = "1m"
         elif tf in ("1day", "d"): tf = "1d"
 
-        if sym not in TV_SYMBOLS:
+        if sym in FOREX_SYMBOLS:
+            ohlc = get_forex_ohlc(FOREX_SYMBOLS[sym], FOREX_TF_MAP.get(tf, "1h"))
+            bias = get_bias(sym, "forex")
+        elif sym in CRYPTO_SYMBOLS:
+            ohlc = get_binance_ohlc(CRYPTO_SYMBOLS[sym], BINANCE_TF_MAP.get(tf, "1h"))
+            bias = get_bias(sym, "crypto")
+        else:
             tg_send(f"⚠️ الزوج {sym} غير مدعوم. اكتب /list", chat_id)
             return
 
         try:
-            ohlc = get_tv_ohlc(sym, tf)
-            bias = get_bias(sym)
             sig, strength, entry, sl, tp, zone, sup, res = analyze(ohlc, bias)
-
             msg = f"📊 تحليل {sym} — فريم {tf}\n"
             msg += f"Bias: {bias} | المنطقة: {zone}\n\n"
             msg += f"الإشارة: *{sig}* ({strength}%)\n"
@@ -322,12 +347,12 @@ def auto_scan():
     last_scan_time = now_ts
 
     watched = [
-        ("EURUSD", "15m"), ("EURUSD", "1h"),
-        ("XAUUSD", "15m"), ("XAUUSD", "1h"),
-        ("BTC", "1h"),
+        ("EURUSD", "forex", "15m"), ("EURUSD", "forex", "1h"),
+        ("XAUUSD", "forex", "15m"), ("XAUUSD", "forex", "1h"),
+        ("BTC", "crypto", "1h"),
     ]
 
-    sym, tf = watched[scan_index % len(watched)]
+    sym, kind, tf = watched[scan_index % len(watched)]
     scan_index += 1
 
     now = int(time.time())
@@ -339,8 +364,13 @@ def auto_scan():
     if state["last_sent"].get(key) == closed_candle_ts: return
 
     try:
-        ohlc = get_tv_ohlc(sym, tf)
-        bias = get_bias(sym)
+        if kind == "forex":
+            ohlc = get_forex_ohlc(FOREX_SYMBOLS[sym], FOREX_TF_MAP[tf])
+            bias = get_bias(sym, "forex")
+        else:
+            ohlc = get_binance_ohlc(CRYPTO_SYMBOLS[sym], BINANCE_TF_MAP[tf])
+            bias = get_bias(sym, "crypto")
+
         if len(ohlc) < 15: return
 
         res = check_active_trade(key, ohlc[-1])
@@ -371,7 +401,7 @@ def auto_scan():
         print(f"scan error ({key}):", e)
 
 def main():
-    print("Bot started (TradingView)...")
+    print("Bot started (TwelveData + Binance)...")
     offset = 0
     while True:
         try:
