@@ -1,22 +1,70 @@
 import urllib.request
 import json
 import time
+import os
 from datetime import datetime, timezone
+from tvDatafeed import TvDatafeed, Interval
 
-TWELVEDATA_KEY = "30b3272d80dc4a12871f83ab08e70cbf"
 TELEGRAM_TOKEN = "9024856940:AAHYfU7ooCqOlZMemsIFPHD-uc7jnJOgK-I"
 CHAT_ID = "5815095690"
 
-FOREX_MAP = {"EURUSD": "EUR/USD", "EURCHF": "EUR/CHF", "AUDUSD": "AUD/USD"}
-CRYPTO_MAP = {"BTC": "bitcoin", "ETH": "ethereum", "XRP": "ripple", "SOL": "solana"}
-CRYPTO_TF_MAP = {"1m": "1m", "5m": "5m", "15m": "15m", "1h": "1h", "1d": "1d"}
+# اختياري: إذا واجهت قيوداً على الرموز، املأ هذين الحقلين بحساب TradingView
+TV_USERNAME = ""
+TV_PASSWORD = ""
+
+# ============ إعداد TradingView ============
+if TV_USERNAME and TV_PASSWORD:
+    tv = TvDatafeed(TV_USERNAME, TV_PASSWORD)
+else:
+    tv = TvDatafeed()  # وضع بدون تسجيل دخول (قد يكون محدوداً)
+
+# جدول الرموز: الاسم المختصر -> (رمز TradingView، البورصة)
+TV_SYMBOLS = {
+    "EURUSD": ("EURUSD", "FX"),
+    "EURCHF": ("EURCHF", "FX"),
+    "AUDUSD": ("AUDUSD", "FX"),
+    "XAUUSD": ("XAUUSD", "OANDA"),  # الذهب
+    "BTC": ("BTCUSDT", "BINANCE"),
+    "ETH": ("ETHUSDT", "BINANCE"),
+    "XRP": ("XRPUSDT", "BINANCE"),
+    "SOL": ("SOLUSDT", "BINANCE"),
+}
+
+# تحويل الفريمات الداخلية إلى فريمات TradingView
+TV_INTERVALS = {
+    "1m": Interval.in_1_minute,
+    "5m": Interval.in_5_minute,
+    "15m": Interval.in_15_minute,
+    "1h": Interval.in_1_hour,
+    "1d": Interval.in_daily,
+}
 TF_SECONDS = {"1m": 60, "5m": 300, "15m": 900, "1h": 3600, "1d": 86400}
 
-last_sent = {}
-last_forex_call = 0
-scan_index = 0
-last_scan_time = 0
-skip_auto_until = 0
+MIN_STRENGTH = 60
+STATE_FILE = "state.json"
+
+# ============ حفظ واسترجاع الحالة ============
+def load_state():
+    if os.path.exists(STATE_FILE):
+        try:
+            with open(STATE_FILE, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {"last_sent": {}, "active_trades": {}, "bias_cache": {}}
+
+def save_state():
+    try:
+        with open(STATE_FILE, "w", encoding="utf-8") as f:
+            json.dump(state, f)
+    except Exception as e:
+        print("save_state error:", e)
+
+state = load_state()
+
+def fmt_price(p):
+    if p is None: return "—"
+    return f"{p:.2f}" if abs(p) >= 100 else f"{p:.5f}"
 
 # ============ Telegram ============
 def tg_send(text, chat_id=CHAT_ID):
@@ -37,38 +85,26 @@ def tg_get_updates(offset):
     except Exception:
         return []
 
-# ============ جلب البيانات ============
-def rate_limit_forex():
-    global last_forex_call
-    elapsed = time.time() - last_forex_call
-    if elapsed < 10:
-        time.sleep(10 - elapsed)
-    last_forex_call = time.time()
+# ============ جلب البيانات من TradingView ============
+def get_tv_ohlc(sym_key, tf_key, n_bars=60):
+    """جلب شموع OHLC من TradingView وإرجاعها كقائمة قواميس."""
+    tv_symbol, exchange = TV_SYMBOLS[sym_key]
+    interval = TV_INTERVALS[tf_key]
+    df = tv.get_hist(symbol=tv_symbol, exchange=exchange, interval=interval, n_bars=n_bars)
+    if df is None or len(df) == 0:
+        raise Exception(f"لا توجد بيانات لـ {sym_key} على {tf_key}")
 
-def get_forex_ohlc(symbol, interval):
-    rate_limit_forex()
-    url = (f"https://api.twelvedata.com/time_series?symbol={symbol}"
-           f"&interval={interval}&outputsize=60&apikey={TWELVEDATA_KEY}")
-    try:
-        with urllib.request.urlopen(url, timeout=20) as r:
-            data = json.loads(r.read().decode())
-        if "values" not in data:
-            raise Exception(data.get("message", "Error"))
-        return [{"open": float(v["open"]), "high": float(v["high"]),
-                 "low": float(v["low"]), "close": float(v["close"])}
-                for v in reversed(data["values"])]
-    finally:
-        last_forex_call = time.time()  # تحديث الوقت حتى في حالة الخطأ
+    candles = []
+    for _, row in df.iterrows():
+        candles.append({
+            "open": float(row["open"]),
+            "high": float(row["high"]),
+            "low": float(row["low"]),
+            "close": float(row["close"]),
+        })
+    return candles[:-1]  # حذف آخر شمعة (غير مكتملة)
 
-def get_crypto_ohlc(coin_id, interval):
-    days_map = {"1m": 1, "5m": 1, "15m": 1, "1h": 2, "1d": 30}
-    days = days_map.get(interval, 2)
-    url = f"https://api.coingecko.com/api/v3/coins/{coin_id}/ohlc?vs_currency=usd&days={days}"
-    with urllib.request.urlopen(url, timeout=20) as r:
-        raw = json.loads(r.read().decode())
-    return [{"open": c[1], "high": c[2], "low": c[3], "close": c[4]} for c in raw]
-
-# ============ أدوات ICT ============
+# ============ أدوات ICT (كما هي) ============
 def find_swings(ohlc, lb=2):
     h, l = [], []
     for i in range(lb, len(ohlc)-lb):
@@ -144,7 +180,7 @@ def premium_discount(ohlc):
     mid = (rh + rl) / 2
     return "premium" if ohlc[-1]["close"] > mid else "discount"
 
-# ============ التحليل الشامل ============
+# ============ التحليل ============
 def analyze(ohlc, bias):
     mss = detect_mss(ohlc)
     ob = detect_ob(ohlc)
@@ -180,14 +216,26 @@ def analyze(ohlc, bias):
         if atr:
             entry = ohlc[-1]["close"]
             if sig == "BUY":
-                sl = min(entry - 1.5*atr, sup) if sup else entry - 1.5*atr
-                tp = entry + 2*(entry-sl)
+                sl = entry - 1.5 * atr
+                tp = entry + 2 * (entry - sl)
             else:
-                sl = max(entry + 1.5*atr, res) if res else entry + 1.5*atr
-                tp = entry - 2*(sl-entry)
+                sl = entry + 1.5 * atr
+                tp = entry - 2 * (sl - entry)
     return sig, strength, entry, sl, tp, zone, sup, res
 
-# ============ معالجة أوامر تيليغرام ============
+# ============ Bias مع Cache ============
+def get_bias(sym_key):
+    cache = state["bias_cache"].get(sym_key)
+    now = time.time()
+    if cache and (now - cache["ts"] < 6 * 3600):
+        return cache["bias"]
+    daily = get_tv_ohlc(sym_key, "1d", n_bars=60)
+    bias = htf_bias(daily)
+    state["bias_cache"][sym_key] = {"ts": now, "bias": bias}
+    save_state()
+    return bias
+
+# ============ أوامر تيليغرام ============
 def handle_command(text, chat_id):
     global skip_auto_until
     t = text.strip().upper().rstrip("/")
@@ -195,44 +243,49 @@ def handle_command(text, chat_id):
         t = "/" + t
 
     if t == "/START":
-        tg_send("👋 مرحباً! أنا بوت تحليل ICT.\n\nالأوامر:\n/analyze EURUSD 1h\n/analyze BTC 1h\n/list\n/help", chat_id)
+        tg_send("👋 مرحباً! أنا بوت تحليل ICT (بيانات TradingView).\n\n"
+                "/analyze EURUSD 15m\n/analyze XAUUSD 1h\n/analyze BTC 1h\n/list\n/help", chat_id)
         return
 
     if t == "/LIST":
-        tg_send("📋 الفوركس: EURUSD, EURCHF, AUDUSD\nالكريبتو: BTC, ETH, XRP, SOL", chat_id)
+        tg_send("📋 الأزواج المتاحة:\nEURUSD, EURCHF, AUDUSD, XAUUSD (الذهب)\nBTC, ETH, XRP, SOL", chat_id)
         return
 
     if t == "/HELP":
-        tg_send("📖 الاستخدام:\n/analyze <الزوج> <الفريم>\nمثال: /analyze EURUSD 1h\nالفريمات: 1m, 5m, 15m, 1h, 1d", chat_id)
+        tg_send("📖 الاستخدام:\n/analyze <الزوج> <الفريم>\n"
+                "الفريمات: 1m, 5m, 15m, 1h, 1d\n"
+                "أمثلة: /analyze EURUSD 15m\n/analyze XAUUSD 1h", chat_id)
         return
 
     if t.startswith("/ANALYZE"):
         parts = t.split()
         if len(parts) < 3:
-            tg_send("⚠️ استخدم: /analyze <الزوج> <الفريم>\nمثال: /analyze EURUSD 1h", chat_id)
+            tg_send("⚠️ استخدم: /analyze <الزوج> <الفريم>\nمثال: /analyze XAUUSD 15m", chat_id)
             return
-        sym = parts[1].replace("/", "")
+        sym = parts[1].replace("/", "").upper()
+        if sym in ("XAU", "GOLD", "XAUD"): sym = "XAUUSD"
         tf = parts[2].lower()
-        tf_fx = "1day" if tf == "1d" else tf
+        if tf in ("15min",): tf = "15m"
+        elif tf in ("5min",): tf = "5m"
+        elif tf in ("1min",): tf = "1m"
+        elif tf in ("1day", "d"): tf = "1d"
+
+        if sym not in TV_SYMBOLS:
+            tg_send(f"⚠️ الزوج {sym} غير مدعوم. اكتب /list", chat_id)
+            return
+
         try:
-            if sym in FOREX_MAP:
-                ohlc = get_forex_ohlc(FOREX_MAP[sym], tf_fx)
-                daily = get_forex_ohlc(FOREX_MAP[sym], "1day")
-                bias = htf_bias(daily)
-            elif sym in CRYPTO_MAP:
-                ohlc = get_crypto_ohlc(CRYPTO_MAP[sym], CRYPTO_TF_MAP.get(tf, "1h"))
-                bias = htf_bias(ohlc)
-            else:
-                tg_send(f"⚠️ الزوج {sym} غير مدعوم", chat_id)
-                return
+            ohlc = get_tv_ohlc(sym, tf)
+            bias = get_bias(sym)
             sig, strength, entry, sl, tp, zone, sup, res = analyze(ohlc, bias)
+
             msg = f"📊 تحليل {sym} — فريم {tf}\n"
             msg += f"Bias: {bias} | المنطقة: {zone}\n\n"
             msg += f"الإشارة: *{sig}* ({strength}%)\n"
             if entry:
-                msg += f"الدخول: `{entry:.5f}`\nST: `{sl:.5f}`\nTP: `{tp:.5f}`\n"
-            if sup: msg += f"الدعم: `{sup:.5f}`\n"
-            if res: msg += f"المقاومة: `{res:.5f}`"
+                msg += f"الدخول: `{fmt_price(entry)}`\nST: `{fmt_price(sl)}`\nTP: `{fmt_price(tp)}`\n"
+            if sup: msg += f"الدعم: `{fmt_price(sup)}`\n"
+            if res: msg += f"المقاومة: `{fmt_price(res)}`"
             tg_send(msg, chat_id)
         except Exception as e:
             tg_send(f"❌ خطأ: {e}", chat_id)
@@ -241,53 +294,84 @@ def handle_command(text, chat_id):
 
     tg_send("🤔 أمر غير مفهوم. اكتب /help", chat_id)
 
-# ============ الفحص التلقائي المخفف ============
+# ============ الفحص التلقائي الذكي ============
+def check_active_trade(key, last_candle):
+    at = state["active_trades"].get(key)
+    if not at: return None
+    direction = at["dir"]
+    sl, tp = at["sl"], at["tp"]
+    high, low = last_candle["high"], last_candle["low"]
+
+    if direction == "SELL":
+        if high >= sl:
+            del state["active_trades"][key]; save_state(); return "❌ ضرب وقف الخسارة (ST)"
+        if low <= tp:
+            del state["active_trades"][key]; save_state(); return "✅ تحقق الهدف (TP)"
+    else:
+        if low <= sl:
+            del state["active_trades"][key]; save_state(); return "❌ ضرب وقف الخسارة (ST)"
+        if high >= tp:
+            del state["active_trades"][key]; save_state(); return "✅ تحقق الهدف (TP)"
+    return "active"
+
 def auto_scan():
     global scan_index, last_scan_time, skip_auto_until
-    if time.time() < skip_auto_until:
-        return
-    watched = [
-        ("EURUSD", "forex", "15m"),
-        ("EURUSD", "forex", "1h"),
-        ("BTC", "crypto", "1h"),
-    ]
-    now = time.time()
-    if now - last_scan_time < 60:
-        return
-    last_scan_time = now
+    if time.time() < skip_auto_until: return
+    now_ts = time.time()
+    if now_ts - last_scan_time < 15: return
+    last_scan_time = now_ts
 
-    sym, kind, tf = watched[scan_index % len(watched)]
+    watched = [
+        ("EURUSD", "15m"), ("EURUSD", "1h"),
+        ("XAUUSD", "15m"), ("XAUUSD", "1h"),
+        ("BTC", "1h"),
+    ]
+
+    sym, tf = watched[scan_index % len(watched)]
     scan_index += 1
 
+    now = int(time.time())
     period = TF_SECONDS[tf]
-    candle_start = now - (now % period)
+    if (now % period) > 180: return
+
+    closed_candle_ts = now - (now % period)
     key = f"{sym}_{tf}"
-    if last_sent.get(key) == candle_start:
-        return
+    if state["last_sent"].get(key) == closed_candle_ts: return
 
     try:
-        if kind == "forex":
-            ohlc = get_forex_ohlc(FOREX_MAP[sym], "1day" if tf=="1d" else tf)
-            daily = get_forex_ohlc(FOREX_MAP[sym], "1day")
-            bias = htf_bias(daily)
-        else:
-            ohlc = get_crypto_ohlc(CRYPTO_MAP[sym], CRYPTO_TF_MAP[tf])
-            bias = htf_bias(ohlc)
-        sig, strength, entry, sl, tp, zone, sup, res = analyze(ohlc, bias)
-        last_sent[key] = candle_start
-        if sig in ("BUY", "SELL"):
+        ohlc = get_tv_ohlc(sym, tf)
+        bias = get_bias(sym)
+        if len(ohlc) < 15: return
+
+        res = check_active_trade(key, ohlc[-1])
+        if res and res != "active":
+            tg_send(f"🔔 صفقة {sym} ({tf}): {res}")
+        if res == "active":
+            state["last_sent"][key] = closed_candle_ts
+            save_state()
+            return
+
+        sig, strength, entry, sl, tp, zone, sup, res_lvl = analyze(ohlc, bias)
+        state["last_sent"][key] = closed_candle_ts
+        save_state()
+
+        if sig in ("BUY", "SELL") and strength >= MIN_STRENGTH:
+            state["active_trades"][key] = {
+                "dir": sig, "entry": entry, "sl": sl, "tp": tp,
+                "strength": strength, "ts": closed_candle_ts
+            }
+            save_state()
             msg = f"📊 *إشارة تلقائية* — {sym} ({tf})\n"
             msg += f"🕐 {datetime.now(timezone.utc).strftime('%H:%M UTC')}\n"
             msg += f"Bias: {bias} | المنطقة: {zone}\n"
             msg += f"الإشارة: *{sig}* ({strength}%)\n"
-            if entry:
-                msg += f"الدخول: `{entry:.5f}`\nST: `{sl:.5f}`\nTP: `{tp:.5f}`"
+            msg += f"الدخول: `{fmt_price(entry)}`\nST: `{fmt_price(sl)}`\nTP: `{fmt_price(tp)}`"
             tg_send(msg)
     except Exception as e:
-        print("scan error:", e)
+        print(f"scan error ({key}):", e)
 
 def main():
-    print("Bot started...")
+    print("Bot started (TradingView)...")
     offset = 0
     while True:
         try:
