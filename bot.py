@@ -4,12 +4,10 @@ import time
 import os
 from datetime import datetime, timezone
 
-# ============ الإعدادات الأساسية ============
 TELEGRAM_TOKEN = "9024856940:AAHYfU7ooCqOlZMemsIFPHD-uc7jnJOgK-I"
 CHAT_ID = "5815095690"
 TWELVEDATA_KEY = "30b3272d80dc4a12871f83ab08e70cbf"
 
-# الفوركس والذهب (TwelveData)
 FOREX_SYMBOLS = {
     "EURUSD": "EUR/USD",
     "EURCHF": "EUR/CHF",
@@ -17,7 +15,6 @@ FOREX_SYMBOLS = {
     "XAUUSD": "XAU/USD",
 }
 
-# العملات الرقمية (Binance)
 CRYPTO_SYMBOLS = {
     "BTC": "BTCUSDT",
     "ETH": "ETHUSDT",
@@ -58,7 +55,6 @@ scan_index = 0
 last_scan_time = 0
 
 
-# ============ حفظ واسترجاع الحالة ============
 def load_state():
     if os.path.exists(STATE_FILE):
         try:
@@ -66,7 +62,12 @@ def load_state():
                 return json.load(f)
         except Exception:
             pass
-    return {"last_sent": {}, "active_trades": {}, "bias_cache": {}}
+    return {
+        "last_sent": {},
+        "active_trades": {},
+        "bias_cache": {},
+        "tg_offset": 0
+    }
 
 
 def save_state():
@@ -86,7 +87,6 @@ def fmt_price(p):
     return f"{p:.2f}" if abs(p) >= 100 else f"{p:.5f}"
 
 
-# ============ Telegram ============
 def tg_send(text, chat_id=CHAT_ID):
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
     data = json.dumps({
@@ -115,7 +115,6 @@ def tg_get_updates(offset):
         return []
 
 
-# ============ جلب البيانات ============
 def rate_limit_forex():
     global last_forex_call
     elapsed = time.time() - last_forex_call
@@ -169,7 +168,6 @@ def get_binance_ohlc(symbol, interval):
     return candles[:-1]
 
 
-# ============ أدوات ICT ============
 def find_swings(ohlc, lb=2):
     h, l = [], []
     for i in range(lb, len(ohlc) - lb):
@@ -255,8 +253,6 @@ def compute_atr(ohlc, p=14):
 
 def detect_support_resistance(ohlc):
     h, l = find_swings(ohlc, 3)
-    if not h or not l:
-        return None, None
     current = ohlc[-1]["close"]
     resistances = [x[1] for x in h if x[1] > current]
     supports = [x[1] for x in l if x[1] < current]
@@ -274,7 +270,6 @@ def premium_discount(ohlc):
     return "premium" if ohlc[-1]["close"] > mid else "discount"
 
 
-# ============ التحليل الشامل ============
 def analyze(ohlc, bias):
     mss = detect_mss(ohlc)
     ob = detect_ob(ohlc)
@@ -329,8 +324,7 @@ def analyze(ohlc, bias):
     else:
         sig, score = "HOLD", 0
 
-    total_tools = 7
-    strength = int((score / total_tools) * 100)
+    strength = int((score / 7) * 100)
 
     entry = sl = tp = None
     if sig != "HOLD" and atr:
@@ -342,10 +336,10 @@ def analyze(ohlc, bias):
             sl = entry + 1.5 * atr
             tp = entry - 2 * (sl - entry)
 
-    return sig, strength, entry, sl, tp, zone, sup, res
+    current_price = ohlc[-1]["close"]
+    return sig, strength, entry, sl, tp, zone, sup, res, bull, bear, current_price
 
 
-# ============ Bias مع Cache ============
 def get_bias(sym_key, kind):
     cache = state["bias_cache"].get(sym_key)
     now = time.time()
@@ -363,7 +357,6 @@ def get_bias(sym_key, kind):
     return bias
 
 
-# ============ أوامر تيليغرام ============
 def handle_command(text, chat_id):
     global skip_auto_until
     t = text.strip().upper().rstrip("/")
@@ -430,15 +423,21 @@ def handle_command(text, chat_id):
                 tg_send(f"⚠️ الزوج {sym} غير مدعوم. اكتب /list", chat_id)
                 return
 
-            sig, strength, entry, sl, tp, zone, sup, res = analyze(ohlc, bias)
+            sig, strength, entry, sl, tp, zone, sup, res, bull, bear, price = analyze(ohlc, bias)
 
             msg = f"📊 تحليل {sym} — فريم {tf}\n"
+            msg += f"السعر الحالي: `{fmt_price(price)}`\n"
             msg += f"Bias: {bias} | المنطقة: {zone}\n\n"
             msg += f"الإشارة: *{sig}* ({strength}%)\n"
+            msg += f"الأصوات: شراء {bull} | بيع {bear}\n"
+
             if entry:
-                msg += f"الدخول: `{fmt_price(entry)}`\n"
+                msg += f"\nالدخول: `{fmt_price(entry)}`\n"
                 msg += f"ST: `{fmt_price(sl)}`\n"
                 msg += f"TP: `{fmt_price(tp)}`\n"
+            else:
+                msg += "\n⚪ لا توجد صفقة واضحة حالياً (تعادل أو ضعف الشروط).\n"
+
             if sup:
                 msg += f"الدعم: `{fmt_price(sup)}`\n"
             if res:
@@ -454,7 +453,6 @@ def handle_command(text, chat_id):
     tg_send("🤔 أمر غير مفهوم. اكتب /help", chat_id)
 
 
-# ============ الفحص التلقائي الذكي ============
 def check_active_trade(key, last_candle):
     at = state["active_trades"].get(key)
     if not at:
@@ -537,7 +535,7 @@ def auto_scan():
             save_state()
             return
 
-        sig, strength, entry, sl, tp, zone, sup, res_lvl = analyze(ohlc, bias)
+        sig, strength, entry, sl, tp, zone, sup, res_lvl, bull, bear, price = analyze(ohlc, bias)
         state["last_sent"][key] = closed_candle_ts
         save_state()
 
@@ -567,17 +565,27 @@ def auto_scan():
 
 def main():
     print("Bot started...")
-    offset = 0
+    offset = state.get("tg_offset", 0)
     while True:
         try:
             updates = tg_get_updates(offset)
             for upd in updates:
                 offset = upd["update_id"] + 1
+                state["tg_offset"] = offset
+                save_state()
+
                 msg = upd.get("message", {})
                 text = msg.get("text", "")
                 chat_id = msg.get("chat", {}).get("id")
+                msg_date = msg.get("date", 0)
+
+                # تجاهل الرسائل القديمة (أكثر من 90 ثانية) لمنع التكرار عند إعادة التشغيل
+                if time.time() - msg_date > 90:
+                    continue
+
                 if text and chat_id:
                     handle_command(text, chat_id)
+
             auto_scan()
         except Exception as e:
             print("main error:", e)
